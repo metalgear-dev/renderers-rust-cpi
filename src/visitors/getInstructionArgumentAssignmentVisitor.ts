@@ -3,17 +3,142 @@ import { isNode, REGISTERED_TYPE_NODE_KINDS } from '@codama/nodes';
 import { extendVisitor, pipe, staticVisitor, visit } from '@codama/visitors-core';
 
 import type { ParsedInstructionArgument } from '../fragments';
-import { addFragmentImports, Fragment, fragment } from '../utils';
+import { addFragmentImports, Fragment, fragment, mergeFragments } from '../utils';
 
-export function getInstructionArgumentAssignmentVisitor(argument: ParsedInstructionArgument, offset: number) {
+export type InstructionArgumentAssignmentOptions = {
+    bufferName: string;
+    useVecBuffer: boolean;
+    /** When true, write by extending the buffer instead of writing at offset (for Vec element serialization). */
+    appendOnly?: boolean;
+};
+
+const DEFAULT_ASSIGNMENT_OPTIONS: InstructionArgumentAssignmentOptions = {
+    bufferName: 'uninit_data',
+    useVecBuffer: false,
+};
+
+type ArgumentWithValueExpression = ParsedInstructionArgument & { valueExpression?: Fragment };
+type AssignmentVisitorResult = [Fragment, number];
+
+function getValueExpr(argument: ArgumentWithValueExpression): Fragment {
+    return (argument as ArgumentWithValueExpression).valueExpression ?? fragment`self.${argument.displayName}`;
+}
+
+export function getInstructionArgumentAssignmentVisitor(
+    argument: ArgumentWithValueExpression,
+    offset: number,
+    options: InstructionArgumentAssignmentOptions = DEFAULT_ASSIGNMENT_OPTIONS,
+) {
+    const { bufferName, useVecBuffer, appendOnly = false } = options;
+    const valueExpr = getValueExpr(argument);
+
     return pipe(
-        staticVisitor((): [Fragment, number] => [fragment``, 0], {
+        staticVisitor((): AssignmentVisitorResult => [fragment``, 0], {
             keys: [...REGISTERED_TYPE_NODE_KINDS, 'definedTypeLinkNode'],
         }),
         v =>
             extendVisitor(v, {
-                visitArrayType() {
-                    return [fragment``, 0];
+                visitArrayType(arrayType): AssignmentVisitorResult {
+                    // Fixed-size array [T; N]: write each element at successive offsets
+                    if (isNode(arrayType.count, 'fixedCountNode')) {
+                        const n = arrayType.count.value;
+                        const elementSize = argument.fixedSize !== null ? argument.fixedSize / n : 0;
+                        const fragments: Fragment[] = [];
+                        let currentOffset = offset;
+                        for (let i = 0; i < n; i++) {
+                            const elemArg: ArgumentWithValueExpression = {
+                                ...argument,
+                                valueExpression: fragment`self.${argument.displayName}[${i}]`,
+                                fixedSize: elementSize,
+                            };
+                            const [frag, nextOffset] = visit(
+                                arrayType.item,
+                                getInstructionArgumentAssignmentVisitor(elemArg, currentOffset, options),
+                            );
+                            fragments.push(frag);
+                            currentOffset = nextOffset;
+                        }
+                        return [mergeFragments(fragments, cs => cs.join('\n')), currentOffset];
+                    }
+
+                    // Variable-length array (Vec): only supported when building a Vec buffer
+                    if (!useVecBuffer) {
+                        return [fragment``, offset];
+                    }
+
+                    // Field is &'a Vec<T>, so use self.x (not &self.x) for .len() and iteration
+                    const vecExpr = fragment`self.${argument.displayName}`;
+
+                    // Remainder: rest of data. For Vec<u8> extend slice; otherwise extend each element.
+                    if (isNode(arrayType.count, 'remainderCountNode')) {
+                        if (isNode(arrayType.item, 'numberTypeNode') && arrayType.item.format === 'u8') {
+                            return [
+                                addFragmentImports(
+                                    fragment`${bufferName}.extend_from_slice(${vecExpr});`,
+                                    [],
+                                ),
+                                offset,
+                            ];
+                        }
+                        // For other item types, extend each element
+                        const elemArg: ArgumentWithValueExpression = {
+                            ...argument,
+                            valueExpression: fragment`item`,
+                            fixedSize: null,
+                        };
+                        const [elemFrag]: AssignmentVisitorResult = visit(
+                            arrayType.item,
+                            getInstructionArgumentAssignmentVisitor(elemArg, offset, {
+                                ...options,
+                                appendOnly: true,
+                            }),
+                        );
+                        return [
+                            addFragmentImports(
+                                fragment`for item in ${vecExpr} {\n${elemFrag}\n}`,
+                                [],
+                            ),
+                            offset,
+                        ];
+                    }
+
+                    // Prefixed: length (e.g. u32) then each item
+                    if (isNode(arrayType.count, 'prefixedCountNode')) {
+                        const prefixType = (arrayType.count as { prefix?: { format?: string } }).prefix;
+                        const prefixFormat = prefixType?.format ?? 'u32';
+                        const lenExpr = fragment`(${vecExpr}.len() as ${prefixFormat})`;
+                        const lenFrag = addFragmentImports(
+                            fragment`${bufferName}.extend_from_slice(&${lenExpr}.to_le_bytes());`,
+                            [],
+                        );
+                        const elemArg: ArgumentWithValueExpression = {
+                            ...argument,
+                            valueExpression: fragment`item`,
+                            fixedSize: null,
+                        };
+                        const [elemFrag]: AssignmentVisitorResult = visit(
+                            arrayType.item,
+                            getInstructionArgumentAssignmentVisitor(elemArg, offset, {
+                                ...options,
+                                appendOnly: true,
+                            }),
+                        );
+                        return [
+                            mergeFragments(
+                                [
+                                    lenFrag,
+                                    addFragmentImports(
+                                        fragment`for item in ${vecExpr} {\n${elemFrag}\n}`,
+                                        [],
+                                    ),
+                                ],
+                                cs => cs.join('\n'),
+                            ),
+                            offset,
+                        ];
+                    }
+
+                    return [fragment``, offset];
                 },
 
                 visitBooleanType() {
@@ -46,15 +171,37 @@ export function getInstructionArgumentAssignmentVisitor(argument: ParsedInstruct
 
                 visitFixedSizeType(fixedSizeType, { self }) {
                     if (isNode(fixedSizeType.type, 'stringTypeNode')) {
-                        let value: Fragment;
-                        if (argument.defaultValue) {
-                            value = fragment`&${argument.resolvedDefaultValue}`;
-                        } else {
-                            value = fragment`self.${argument.displayName}.as_ref()`;
+                        const value =
+                            argument.defaultValue ?
+                                fragment`&${argument.resolvedDefaultValue}`
+                            :   fragment`${valueExpr}.as_ref()`;
+                        if (appendOnly) {
+                            return [
+                                addFragmentImports(
+                                    fragment`${bufferName}.extend_from_slice(${value}.as_bytes());`,
+                                    [],
+                                ),
+                                offset,
+                            ];
+                        }
+                        if (useVecBuffer) {
+                            return [
+                                mergeFragments(
+                                    [
+                                        addFragmentImports(
+                                            fragment`${bufferName}.resize(${offset} + ${argument.fixedSize!}, 0);`,
+                                            [],
+                                        ),
+                                        fragment`${bufferName}[${offset}..].copy_from_slice(${value}.as_bytes());`,
+                                    ],
+                                    cs => cs.join('\n'),
+                                ),
+                                offset + argument.fixedSize!,
+                            ];
                         }
                         return [
                             addFragmentImports(
-                                fragment`write_bytes(&mut uninit_data[${offset}..${offset + argument.fixedSize!}], ${value});`,
+                                fragment`write_bytes(&mut ${bufferName}[${offset}..${offset + argument.fixedSize!}], ${value});`,
                                 ['super::write_bytes'],
                             ),
                             offset + argument.fixedSize!,
@@ -69,29 +216,69 @@ export function getInstructionArgumentAssignmentVisitor(argument: ParsedInstruct
                 },
 
                 visitNumberType(numberType) {
-                    if (numberType.format === 'u8') {
-                        let value: Fragment;
-                        if (argument.defaultValue) {
-                            value = fragment`${argument.resolvedDefaultValue}`;
-                        } else {
-                            value = fragment`self.${argument.displayName}`;
-                        }
-                        return [fragment`uninit_data[${offset}] = ${value};`, offset + 1];
-                    } else {
-                        let value: Fragment;
-                        if (argument.defaultValue) {
-                            value = fragment`${argument.resolvedDefaultValue}${numberType.format}`;
-                        } else {
-                            value = fragment`self.${argument.displayName}`;
+                    // Add type suffix for literal numbers (e.g. 8u32) so .to_le_bytes() is valid in Rust
+                    const value =
+                        argument.defaultValue ?
+                            fragment`${argument.resolvedDefaultValue}${numberType.format}`
+                        :   valueExpr;
+                    if (appendOnly) {
+                        if (numberType.format === 'u8') {
+                            return [
+                                addFragmentImports(
+                                    fragment`${bufferName}.extend_from_slice(&[${value}]);`,
+                                    [],
+                                ),
+                                offset,
+                            ];
                         }
                         return [
                             addFragmentImports(
-                                fragment`write_bytes(&mut uninit_data[${offset}..${offset + argument.fixedSize!}], &${value}.to_le_bytes());`,
-                                ['super::write_bytes'],
+                                fragment`${bufferName}.extend_from_slice(&${value}.to_le_bytes());`,
+                                [],
                             ),
-                            offset + argument.fixedSize!,
+                            offset,
                         ];
                     }
+                    if (numberType.format === 'u8') {
+                    if (useVecBuffer) {
+                        return [
+                            mergeFragments(
+                                [
+                                    addFragmentImports(
+                                        fragment`${bufferName}.resize(${offset} + 1, 0);`,
+                                        [],
+                                    ),
+                                    fragment`${bufferName}[${offset}] = ${value};`,
+                                ],
+                                cs => cs.join('\n'),
+                            ),
+                            offset + 1,
+                        ];
+                    }
+                    return [fragment`${bufferName}[${offset}] = ${value};`, offset + 1];
+                }
+                if (useVecBuffer) {
+                    return [
+                        mergeFragments(
+                            [
+                                addFragmentImports(
+                                    fragment`${bufferName}.resize(${offset} + ${argument.fixedSize!}, 0);`,
+                                    [],
+                                ),
+                                fragment`${bufferName}[${offset}..].copy_from_slice(&${value}.to_le_bytes());`,
+                            ],
+                            cs => cs.join('\n'),
+                        ),
+                        offset + argument.fixedSize!,
+                    ];
+                }
+                return [
+                    addFragmentImports(
+                        fragment`write_bytes(&mut ${bufferName}[${offset}..${offset + argument.fixedSize!}], &${value}.to_le_bytes());`,
+                        ['super::write_bytes'],
+                    ),
+                    offset + argument.fixedSize!,
+                ];
                 },
 
                 visitOptionType() {
@@ -99,15 +286,37 @@ export function getInstructionArgumentAssignmentVisitor(argument: ParsedInstruct
                 },
 
                 visitPublicKeyType() {
-                    let value: Fragment;
-                    if (argument.defaultValue) {
-                        value = fragment`${argument.resolvedDefaultValue}`;
-                    } else {
-                        value = fragment`self.${argument.displayName}`;
+                    const value =
+                        argument.defaultValue ?
+                            fragment`${argument.resolvedDefaultValue}`
+                        :   valueExpr;
+                    if (appendOnly) {
+                        return [
+                            addFragmentImports(
+                                fragment`${bufferName}.extend_from_slice(${value}.as_ref());`,
+                                [],
+                            ),
+                            offset,
+                        ];
+                    }
+                    if (useVecBuffer) {
+                        return [
+                            mergeFragments(
+                                [
+                                    addFragmentImports(
+                                        fragment`${bufferName}.resize(${offset} + ${argument.fixedSize!}, 0);`,
+                                        [],
+                                    ),
+                                    fragment`${bufferName}[${offset}..].copy_from_slice(${value}.as_ref());`,
+                                ],
+                                cs => cs.join('\n'),
+                            ),
+                            offset + argument.fixedSize!,
+                        ];
                     }
                     return [
                         addFragmentImports(
-                            fragment`write_bytes(&mut uninit_data[${offset}..${offset + argument.fixedSize!}], ${value}.as_ref());`,
+                            fragment`write_bytes(&mut ${bufferName}[${offset}..${offset + argument.fixedSize!}], ${value}.as_ref());`,
                             ['super::write_bytes'],
                         ),
                         offset + argument.fixedSize!,

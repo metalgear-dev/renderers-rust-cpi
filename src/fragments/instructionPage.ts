@@ -125,10 +125,13 @@ function getInstructionImplFragment(
         instructionNode.accounts.map(account => {
             const name = snakeCase(account.name);
             const isWritable = account.isWritable ? 'true' : 'false';
+            const accountRef = account.isOptional
+                ? fragment`self.${name}.as_ref().expect("${name} is required")`
+                : fragment`self.${name}`;
             const accountMetaArguments =
                 account.isSigner === 'either'
-                    ? fragment`self.${name}.0.key(), ${isWritable}, self.${name}.1`
-                    : fragment`self.${name}.key(), ${isWritable}, ${account.isSigner}`;
+                    ? fragment`${accountRef}.0.key(), ${isWritable}, ${accountRef}.1`
+                    : fragment`${accountRef}.key(), ${isWritable}, ${account.isSigner}`;
             return fragment`AccountMeta::new(${accountMetaArguments}),`;
         }),
         cs => cs.join('\n'),
@@ -137,7 +140,10 @@ function getInstructionImplFragment(
     const accountsFragment = mergeFragments(
         instructionNode.accounts.map(account => {
             const name = snakeCase(account.name);
-            return fragment`&self.${name},`;
+            const accountRef = account.isOptional
+                ? fragment`self.${name}.as_ref().expect("${name} is required")`
+                : fragment`&self.${name}`;
+            return fragment`${accountRef},`;
         }),
         cs => cs.join('\n'),
     );
@@ -205,19 +211,46 @@ function getInstructionDataFragment(
     const singleArgumentFragment = getInstructionDataFromSingleArgumentFragment(instructionArguments);
     if (singleArgumentFragment) return singleArgumentFragment;
 
+    // Variable-sized instruction data (e.g. when any argument is Vec): build with Vec<u8>
+    if (instructionFixedSize === null) {
+        const declareDataFragment = fragment`let mut data = Vec::new();`;
+        let offset = 0;
+        const assignFragments: Fragment[] = [];
+        for (const argument of instructionArguments) {
+            const [frag, updated] = visit(
+                argument.type,
+                getInstructionArgumentAssignmentVisitor(argument, offset, {
+                    bufferName: 'data',
+                    useVecBuffer: true,
+                }),
+            ) as [Fragment, number];
+            offset = updated;
+            assignFragments.push(frag);
+        }
+        const assignDataContentFragment = mergeFragments(assignFragments, cs => cs.join('\n'));
+        const dataSliceFragment = fragment`let data = data.as_slice();`;
+        return mergeFragments(
+            [declareDataFragment, assignDataContentFragment, dataSliceFragment],
+            cs => cs.join('\n'),
+        );
+    }
+
+    // Fixed-size instruction data
     const declareDataFragment = addFragmentImports(
-        fragment`let mut uninit_data = [UNINIT_BYTE; ${instructionFixedSize !== null ? instructionFixedSize : 0}];`,
+        fragment`let mut uninit_data = [UNINIT_BYTE; ${instructionFixedSize}];`,
         ['super::UNINIT_BYTE', 'core::slice::from_raw_parts'],
     );
     let offset = 0;
-    const assignDataContentFragment = mergeFragments(
-        instructionArguments.map(argument => {
-            const [fragment, updated] = visit(argument.type, getInstructionArgumentAssignmentVisitor(argument, offset));
-            offset = updated;
-            return fragment;
-        }),
-        cs => cs.join('\n'),
-    );
+    const fixedAssignFragments: Fragment[] = [];
+    for (const argument of instructionArguments) {
+        const [frag, updated] = visit(
+            argument.type,
+            getInstructionArgumentAssignmentVisitor(argument, offset),
+        ) as [Fragment, number];
+        offset = updated;
+        fixedAssignFragments.push(frag);
+    }
+    const assignDataContentFragment = mergeFragments(fixedAssignFragments, cs => cs.join('\n'));
     const transmuteData = fragment`let data =  unsafe { from_raw_parts(uninit_data.as_ptr() as _, ${offset}) };`;
 
     return mergeFragments([declareDataFragment, assignDataContentFragment, transmuteData], cs => cs.join('\n'));
@@ -241,6 +274,18 @@ function getInstructionDataFromSingleArgumentFragment(
         return argument.resolvedDefaultValue
             ? fragment`let data = ${argument.resolvedDefaultValue}.as_bytes();`
             : fragment`let data = self.${argument.displayName}.as_bytes();`;
+    }
+
+    // Single Vec<u8> (remainder array of u8): use slice directly without copying.
+    if (
+        isNode(argument.type, 'arrayTypeNode') &&
+        isNode(argument.type.count, 'remainderCountNode') &&
+        isNode(argument.type.item, 'numberTypeNode') &&
+        argument.type.item.format === 'u8'
+    ) {
+        return argument.resolvedDefaultValue
+            ? fragment`let data = ${argument.resolvedDefaultValue}.as_slice();`
+            : fragment`let data = self.${argument.displayName}.as_slice();`;
     }
 
     // When there is a single byte argument, the instruction data is a single-element byte array.

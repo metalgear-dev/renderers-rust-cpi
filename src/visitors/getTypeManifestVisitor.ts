@@ -71,6 +71,17 @@ export function getTypeManifestVisitor(options: {
                         };
                     }
 
+                    // Variable-length array: prefixed (length + items) or remainder (rest of data) → Vec<T>
+                    if (
+                        isNode(arrayType.count, 'prefixedCountNode') ||
+                        isNode(arrayType.count, 'remainderCountNode')
+                    ) {
+                        return {
+                            ...childManifest,
+                            type: fragment`Vec<${childManifest.type}>`,
+                        };
+                    }
+
                     // TODO: Add to the Rust validator.
                     throw new Error('Array size currently not supported.');
                 },

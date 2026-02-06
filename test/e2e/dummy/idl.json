@@ -133,6 +133,95 @@
             }
           ],
           "arguments": []
+        },
+        {
+          "kind": "instructionNode",
+          "name": "instruction8",
+          "optionalAccountStrategy": "programId",
+          "docs": ["Testing instructions with Vec argument"],
+          "accounts": [],
+          "arguments": [
+            {
+              "kind": "instructionArgumentNode",
+              "name": "data",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+                "count": { "kind": "remainderCountNode" }
+              },
+              "docs": []
+            }
+          ],
+          "remainingAccounts": []
+        },
+        {
+          "kind": "instructionNode",
+          "name": "instruction9",
+          "optionalAccountStrategy": "programId",
+          "docs": ["Testing instructions with Vec<Pubkey> argument"],
+          "accounts": [],
+          "arguments": [
+            {
+              "kind": "instructionArgumentNode",
+              "name": "pubkeys",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": { "kind": "publicKeyTypeNode" },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" }
+                }
+              },
+              "docs": []
+            }
+          ],
+          "remainingAccounts": []
+        },
+        {
+          "kind": "instructionNode",
+          "name": "instruction10",
+          "optionalAccountStrategy": "programId",
+          "docs": ["Testing instructions with Vec<u16> argument"],
+          "accounts": [],
+          "arguments": [
+            {
+              "kind": "instructionArgumentNode",
+              "name": "values",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": { "kind": "numberTypeNode", "format": "u16", "endian": "le" },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" }
+                }
+              },
+              "docs": []
+            }
+          ],
+          "remainingAccounts": []
+        },
+        {
+          "kind": "instructionNode",
+          "name": "instruction11",
+          "optionalAccountStrategy": "programId",
+          "docs": ["Testing instructions with Vec<u64> argument"],
+          "accounts": [],
+          "arguments": [
+            {
+              "kind": "instructionArgumentNode",
+              "name": "amounts",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": { "kind": "numberTypeNode", "format": "u64", "endian": "le" },
+                "count": {
+                  "kind": "prefixedCountNode",
+                  "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" }
+                }
+              },
+              "docs": []
+            }
+          ],
+          "remainingAccounts": []
         }
       ],
       "definedTypes": [],
